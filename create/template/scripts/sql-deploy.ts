@@ -26,12 +26,17 @@
  *
  *   deno task sql:deploy --yes                # з машини розробника
  *   deno run -A ./scripts/sql-deploy.ts ./app --yes --no-assemble   # predeploy
+ *
+ * Пакет іде ОДНІЄЮ транзакцією: відмова посередині лишає базу зі старою схемою
+ * цілком, тож розкат, що впав на predeploy, не застає півоновленої бази. Чекати
+ * на блокування таблиці публікація готова 5 с (`--lock-timeout=30s` — інша
+ * межа), далі відмовляє, а не ставить у чергу за собою весь застосунок.
  */
 import { resolve } from "@std/path";
 import { configFromEnv } from "@altera/server";
 import { getCoreSqlPackage } from "@altera/server/sql";
 import { assembleSqlPackage } from "@altera/tools/assemble-sql-package";
-import { publishAppSql } from "@altera/tools/publish-app-sql";
+import { lockTimeoutFromArgs, publishAppSql } from "@altera/tools/publish-app-sql";
 
 const verbose = Deno.args.includes("--verbose");
 const confirmed = Deno.args.includes("--yes");
@@ -54,5 +59,5 @@ console.log(`→ публікую SQL у ${target}`);
 if (!skipAssemble) {
   await assembleSqlPackage(appDir, { coreSql: getCoreSqlPackage, verbose });
 }
-await publishAppSql({ appDir, verbose });
+await publishAppSql({ appDir, verbose, lockTimeout: lockTimeoutFromArgs(Deno.args) });
 console.log(`✅ SQL опубліковано в ${target}`);

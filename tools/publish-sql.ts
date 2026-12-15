@@ -9,7 +9,7 @@ import { publishAppSql } from "./publish-app-sql.ts";
 import { assertDevEnvironmentOrExit } from "./dev-guard.ts";
 
 export async function publishAppSqlPackage(
-  options: { appDir: string; coreSql: CoreSqlLookup; verbose?: boolean },
+  options: { appDir: string; coreSql: CoreSqlLookup; verbose?: boolean; lockTimeout?: string },
 ) {
   // Публікація йде в БД із .env — це дев-інструмент. Продуктивну базу
   // накочують зібраним _sqlpackage через psql (docs/deployment.md, розділ 8).
@@ -19,6 +19,6 @@ export async function publishAppSqlPackage(
   const verbose = options.verbose ?? false;
 
   await assembleSqlPackage(appDir, { coreSql: options.coreSql, verbose });
-  await publishAppSql({ appDir, verbose });
+  await publishAppSql({ appDir, verbose, lockTimeout: options.lockTimeout });
   console.log("SQL published OK");
 }

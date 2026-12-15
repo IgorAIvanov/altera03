@@ -31,83 +31,131 @@ async function loadManifest(appDir: string): Promise<SqlManifest> {
   return JSON.parse(manifestRaw) as SqlManifest;
 }
 
-export async function publishSqlText(sqlText: string, options?: { verbose?: boolean; successMessage?: string }) {
-  const verboseMode = options?.verbose ?? false;
+/**
+ * Скільки публікація чекає на блокування таблиці, перш ніж відмовитися.
+ *
+ * Без межі `alter table` чекав би вічно — а поки він стоїть у черзі за чиїмось
+ * довгим читанням, за НИМ стають усі наступні запити до таблиці: деплой схеми
+ * зупиняв би застосунок, не зробивши ще нічого. З межею публікація відмовляє,
+ * і завдяки одній транзакції після відмови в базі лишається стара схема цілком.
+ * Межа обмежує ОЧІКУВАННЯ, а не утримання: взяте блокування тримається до коміту.
+ */
+export const DEFAULT_LOCK_TIMEOUT = "5s";
+
+/** Формат значення `lock_timeout` Postgres: число з одиницею (`500ms`, `5s`, `1min`); `0` — без межі. */
+const LOCK_TIMEOUT_PATTERN = /^\d+\s*(ms|s|min)?$/;
+
+export interface PublishOptions {
+  verbose?: boolean;
+  /** Межа очікування блокування (`lock_timeout`), умовчання — {@link DEFAULT_LOCK_TIMEOUT}. */
+  lockTimeout?: string;
+}
+
+interface SqlPart {
+  label: string;
+  sql: string;
+}
+
+function resolveLockTimeout(value: string | undefined): string {
+  const lockTimeout = (value ?? DEFAULT_LOCK_TIMEOUT).trim();
+  if (!LOCK_TIMEOUT_PATTERN.test(lockTimeout)) {
+    throw new Error(`lock timeout «${lockTimeout}» не розпізнано: очікується 500ms, 5s, 1min або 0`);
+  }
+  return lockTimeout;
+}
+
+/**
+ * Накотити частини ОДНІЄЮ транзакцією: або весь пакет, або нічого.
+ *
+ * Доти кожна секція (структура, міграції, функції, сіди) комітилася окремо, і
+ * відмова посередині лишала базу з новою структурою під старими функціями — а
+ * живий сервер працював саме з цим станом. Ціна атомарності: блокування, які
+ * бере структура, тримаються до кінця всього пакета, а не лише своєї секції.
+ */
+async function publishParts(parts: readonly SqlPart[], options: PublishOptions = {}) {
+  const verboseMode = options.verbose ?? false;
+  const lockTimeout = resolveLockTimeout(options.lockTimeout);
   const sql = createSqlClient();
 
   try {
     await sql.begin(async (tx) => {
       await tx`set local client_min_messages = error`;
-      await tx.unsafe(sqlText);
+      await tx`select set_config('lock_timeout', ${lockTimeout}, true)`;
+      for (const part of parts) {
+        await tx.unsafe(part.sql);
+        if (verboseMode) console.log(`  · ${part.label}`);
+      }
     });
-
-    if (verboseMode && options?.successMessage) {
-      console.log(options.successMessage);
+  } catch (error) {
+    // 55P03 lock_not_available — не дочекалися блокування в межах lock_timeout.
+    if ((error as { code?: string }).code === "55P03") {
+      throw new Error(
+        `Публікацію скасовано: таблиця зайнята довше за lock_timeout = ${lockTimeout}. ` +
+          `Схема в базі лишилася попередньою цілком — повтори пізніше або збільш межу (--lock-timeout=30s).`,
+        { cause: error },
+      );
     }
+    throw error;
   } finally {
     await sql.end();
   }
 }
 
-export async function publishAppSql(options: { appDir: string; verbose?: boolean }) {
-  const { appDir } = options;
-  const verboseMode = options.verbose ?? false;
-  const manifest = await loadManifest(appDir);
+/** `--lock-timeout=30s` з аргументів командного рядка; без прапорця — `undefined` (умовчання). */
+export function lockTimeoutFromArgs(args: readonly string[]): string | undefined {
+  const flag = args.find((arg) => arg.startsWith("--lock-timeout="));
+  return flag?.slice("--lock-timeout=".length);
+}
+
+export async function publishSqlText(sqlText: string, options?: PublishOptions & { successMessage?: string }) {
+  await publishParts([{ label: "SQL", sql: sqlText }], options);
+  if (options?.verbose && options.successMessage) {
+    console.log(options.successMessage);
+  }
+}
+
+/**
+ * Зібрати частини пакета з диска ДО підключення: порожня чи відсутня секція
+ * має відмовити, не відкривши транзакції.
+ */
+async function readPackageParts(appDir: string, manifest: SqlManifest): Promise<SqlPart[]> {
   const sectionOutputs = manifest.outputs ?? {};
-  const publishRepoPrintTemplates = async () => {
-    const printTemplateRepublishSql = await buildRepoPrintTemplateRepublishSql(appDir);
-    if (!printTemplateRepublishSql.trim()) {
-      return;
+  const files = Object.keys(sectionOutputs).length > 0
+    ? [
+      { key: "structure", fallback: "struc_app.sql" },
+      { key: "migrations", fallback: "migration_app.sql" },
+      { key: "models", fallback: "models_app.sql" },
+      { key: "data", fallback: "data_app.sql" },
+    ].map((section) => sectionOutputs[section.key] || section.fallback)
+    : [manifest.output || "app.sql"];
+
+  const parts: SqlPart[] = [];
+  for (const fileName of files) {
+    const filePath = join(appDir, "_sqlpackage", fileName);
+    const sqlText = await Deno.readTextFile(filePath);
+    if (sqlText.trim() === "") {
+      throw new Error(`Bundled SQL section is empty: ${filePath}`);
     }
-
-    await publishSqlText(printTemplateRepublishSql, {
-      verbose: verboseMode,
-      successMessage: "Published repository print templates marked with republishOnPublish.",
-    });
-  };
-
-  const sectionOrder = [
-    { key: "structure", fallback: "struc_app.sql" },
-    { key: "migrations", fallback: "migration_app.sql" },
-    { key: "models", fallback: "models_app.sql" },
-    { key: "data", fallback: "data_app.sql" },
-  ];
-
-  if (Object.keys(sectionOutputs).length > 0) {
-    for (const section of sectionOrder) {
-      const fileName = sectionOutputs[section.key] || section.fallback;
-      const filePath = join(appDir, "_sqlpackage", fileName);
-      const sqlText = await Deno.readTextFile(filePath);
-
-      if (sqlText.trim() === "") {
-        throw new Error(`Bundled SQL section is empty: ${filePath}`);
-      }
-
-      await publishSqlText(sqlText, {
-        verbose: verboseMode,
-        successMessage: `Published SQL section: ${filePath}`,
-      });
-    }
-
-    await publishRepoPrintTemplates();
-    await reportDocumentLinkProblems();
-    return;
+    parts.push({ label: filePath, sql: sqlText });
   }
 
-  const outputName = manifest.output || "app.sql";
-  const bundledSqlPath = join(appDir, "_sqlpackage", outputName);
-  const bundledSql = await Deno.readTextFile(bundledSqlPath);
-
-  if (bundledSql.trim() === "") {
-    throw new Error(`Bundled SQL file is empty: ${bundledSqlPath}`);
+  const printTemplateRepublishSql = await buildRepoPrintTemplateRepublishSql(appDir);
+  if (printTemplateRepublishSql.trim()) {
+    parts.push({ label: "print templates marked with republishOnPublish", sql: printTemplateRepublishSql });
   }
+  return parts;
+}
 
-  await publishSqlText(bundledSql, {
-    verbose: verboseMode,
-    successMessage: `Published SQL package: ${bundledSqlPath}`,
-  });
+export async function publishAppSql(options: { appDir: string } & PublishOptions) {
+  const { appDir } = options;
+  const manifest = await loadManifest(appDir);
+  const parts = await readPackageParts(appDir, manifest);
 
-  await publishRepoPrintTemplates();
+  if (options.verbose) console.log("Publishing SQL package in one transaction:");
+  await publishParts(parts, options);
+  if (options.verbose) console.log("Committed.");
+
+  // Після коміту й окремим з'єднанням: це звіт, а не частина схеми.
   await reportDocumentLinkProblems();
 }
 
@@ -179,9 +227,9 @@ async function main() {
   const verboseMode = Deno.args.includes("--verbose");
   const appArg = Deno.args.find((arg) => !arg.startsWith("--"));
   if (!appArg) {
-    throw new Error("Вкажи каталог застосунку: publish-app-sql <appDir> [--verbose]");
+    throw new Error("Вкажи каталог застосунку: publish-app-sql <appDir> [--verbose] [--lock-timeout=5s]");
   }
-  await publishAppSql({ appDir: resolve(appArg), verbose: verboseMode });
+  await publishAppSql({ appDir: resolve(appArg), verbose: verboseMode, lockTimeout: lockTimeoutFromArgs(Deno.args) });
 }
 
 if (import.meta.main) {
